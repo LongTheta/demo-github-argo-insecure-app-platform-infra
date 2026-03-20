@@ -1,0 +1,447 @@
+{
+  "production_readiness": "NOT_READY",
+  "production_baseline": {
+    "required_components": [
+      { "id": "networking_subnets", "component": "VPC subnet configuration", "category": "reliability" },
+      { "id": "network_isolation", "component": "Network isolation constructs", "category": "security" },
+      { "id": "iam_roles", "component": "IAM roles and policies", "category": "security" },
+      { "id": "secrets_management", "component": "Secrets not in code", "category": "security" },
+      { "id": "encryption_at_rest", "component": "Encryption for sensitive data", "category": "security" },
+      { "id": "cost_allocation_tags", "component": "Cost allocation tags", "category": "cost_optimization" },
+      { "id": "cicd_apply", "component": "CI/CD with apply capability", "category": "operational_excellence" },
+      { "id": "approval_gate_prod", "component": "Approval gate for production", "category": "operational_excellence" },
+      { "id": "observability", "component": "Logging and metrics", "category": "observability" }
+    ],
+    "missing_components": [
+      { "component_id": "secrets_management", "reason": "No Secrets Manager, Parameter Store, or external vault; secrets would be at risk if added", "finding_ids": ["F1"] },
+      { "component_id": "iam_roles", "reason": "No IRSA, pod identity, or least-privilege roles defined for workload", "finding_ids": ["F5"] },
+      { "component_id": "approval_gate_prod", "reason": "Argo CD automated sync; no manual approval for production deployment", "finding_ids": ["F7"] },
+      { "component_id": "observability", "reason": "No structured logging, metrics, or alerting in app or manifests", "finding_ids": ["F11"] },
+      { "component_id": "cost_allocation_tags", "reason": "Minimal labels on namespace/deployment; no environment, cost-center, or project tags", "finding_ids": ["F12"] }
+    ],
+    "not_ready_reason": "NOT_READY because: (1) No secrets management — credentials would be at risk. (2) No IAM roles or pod security — least privilege cannot be assessed. (3) No approval gate for production — Argo CD auto-syncs with prune/selfHeal. (4) No observability — logging, metrics, alerting missing. (5) No cost allocation tags — governance and FinOps blocked."
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "title": "Missing secrets management",
+      "summary": "No evidence of Secrets Manager, Parameter Store, or external vault. If app needs API keys or credentials, they would be at risk.",
+      "severity": "CRITICAL",
+      "category": "security",
+      "blocking_status": "security_blocker",
+      "affected_files": ["k8s/deployment.yaml", ".github/workflows/ci.yml"],
+      "evidence": "deployment.yaml uses env vars (FLASK_ENV only); no secretRef, externalSecrets, or vault references. CI has no secret injection pattern.",
+      "impact": "Credentials in code or env would violate least privilege and compliance. Supply chain and runtime exposure.",
+      "recommendation": "Use Kubernetes External Secrets Operator or native Secret with values from AWS Secrets Manager/Parameter Store. Never commit secrets.",
+      "remediation_plan": {
+        "steps": [
+          "Create secret in AWS Secrets Manager or Parameter Store",
+          "Add ExternalSecret or init container to sync secret into K8s Secret",
+          "Reference secret via secretKeyRef in deployment env",
+          "Remove any placeholder or hardcoded credentials"
+        ],
+        "validation_steps": ["Verify no secrets in git history", "Confirm app reads from env/secretRef"]
+      },
+      "expected_score_impact": 0.8,
+      "implementation_effort": "medium",
+      "evidence_type": "missing",
+      "confidence": "Strongly Inferred",
+      "confidence_score": 0.85
+    },
+    {
+      "id": "F2",
+      "title": "Unpinned container images",
+      "summary": "Dockerfile and deployment use mutable :latest tags; increases supply chain risk.",
+      "severity": "CRITICAL",
+      "category": "security",
+      "blocking_status": "security_blocker",
+      "affected_files": ["Dockerfile", "k8s/deployment.yaml"],
+      "evidence": "Dockerfile: FROM python:latest. deployment.yaml: image: registry.example.com/demo-gitlab-argo-insecure-app:latest",
+      "impact": "Non-reproducible builds; supply chain attacks via image substitution. FedRAMP/NIST SI-7 alignment failure.",
+      "recommendation": "Pin base image by digest (e.g. python@sha256:...). Pin app image by digest or immutable tag in deployment.",
+      "remediation_plan": {
+        "steps": [
+          "Replace python:latest with python:3.11-slim@sha256:<digest> in Dockerfile",
+          "Use digest or immutable tag (e.g. git-sha) for app image in deployment.yaml",
+          "Add image digest verification in CI"
+        ],
+        "validation_steps": ["docker build succeeds", "deployment references digest"]
+      },
+      "expected_score_impact": 0.7,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F3",
+      "title": "Argo CD automated sync without safeguards",
+      "summary": "Automated prune and selfHeal enabled; no sync windows or manual approval.",
+      "severity": "HIGH",
+      "category": "security",
+      "blocking_status": "security_blocker",
+      "affected_files": ["argo/application.yaml"],
+      "evidence": "syncPolicy.automated: prune: true, selfHeal: true. targetRevision: HEAD. No sync windows.",
+      "impact": "Unexpected resource deletion; auto-revert of manual fixes; deploys latest commit without promotion control.",
+      "recommendation": "Disable automated sync for production; use manual sync or sync windows. Pin targetRevision to release tag or commit.",
+      "remediation_plan": {
+        "steps": [
+          "Set syncPolicy.automated to false for production app",
+          "Use targetRevision: refs/tags/v* or specific commit SHA",
+          "Add sync windows for production if automated sync required",
+          "Implement promotion path: dev → staging → prod with approval"
+        ],
+        "validation_steps": ["Argo CD app shows manual sync or restricted windows"]
+      },
+      "expected_score_impact": 0.6,
+      "implementation_effort": "medium",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F4",
+      "title": "Missing resource requests and limits",
+      "summary": "Deployment has no resources.requests or resources.limits.",
+      "severity": "HIGH",
+      "category": "reliability",
+      "blocking_status": "deployment_blocker",
+      "affected_files": ["k8s/deployment.yaml"],
+      "evidence": "containers[0] has no resources block. Comment in file: '# No resources.requests', '# No resources.limits'",
+      "impact": "Scheduler cannot bin-pack; risk of OOM kills; noisy neighbor; unpredictable performance.",
+      "recommendation": "Add resources.requests and resources.limits for CPU and memory.",
+      "remediation_plan": {
+        "steps": [
+          "Add resources.requests: cpu, memory based on app profile",
+          "Add resources.limits: memory (required for QoS); cpu optional",
+          "Example: requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 256Mi}"
+        ],
+        "validation_steps": ["kubectl describe pod shows Limits and Requests"]
+      },
+      "expected_score_impact": 0.5,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F5",
+      "title": "No securityContext on deployment",
+      "summary": "Pod and container lack runAsNonRoot, readOnlyRootFilesystem, drop capabilities.",
+      "severity": "HIGH",
+      "category": "security",
+      "blocking_status": "security_blocker",
+      "affected_files": ["k8s/deployment.yaml"],
+      "evidence": "spec.template.spec has no securityContext. containers[0] has no securityContext. Comment: '# No securityContext'",
+      "impact": "Runs as root; writable root filesystem; excess capabilities. Pod Security Standards violation.",
+      "recommendation": "Add securityContext: runAsNonRoot: true, runAsUser, readOnlyRootFilesystem where possible, drop ALL capabilities.",
+      "remediation_plan": {
+        "steps": [
+          "Add pod-level securityContext: runAsNonRoot: true, runAsUser: 1000",
+          "Add container securityContext: allowPrivilegeEscalation: false, readOnlyRootFilesystem: true (if app supports), capabilities: drop: [ALL]",
+          "Use tmpfs for writable dirs if readOnlyRootFilesystem enabled"
+        ],
+        "validation_steps": ["Pod starts successfully", "kubectl get pod -o yaml shows securityContext"]
+      },
+      "expected_score_impact": 0.6,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F6",
+      "title": "Unpinned GitHub Actions",
+      "summary": "Actions use tags (v4, v5) instead of full commit SHA.",
+      "severity": "HIGH",
+      "category": "security",
+      "blocking_status": "improvement",
+      "affected_files": [".github/workflows/ci.yml"],
+      "evidence": "actions/checkout@v4, actions/setup-python@v5, actions/upload-artifact@v4, actions/download-artifact@v4",
+      "impact": "Supply chain risk; action maintainer can change tag. NIST SI-7, supply chain integrity.",
+      "recommendation": "Pin all actions by full commit SHA (e.g. actions/checkout@<sha>).",
+      "remediation_plan": {
+        "steps": [
+          "Resolve each action to its current commit SHA",
+          "Replace @v4 with @<full-sha> in workflow",
+          "Document SHA and review periodically"
+        ],
+        "validation_steps": ["Workflow runs successfully", "All actions reference sha"]
+      },
+      "expected_score_impact": 0.4,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F7",
+      "title": "No approval gate for production deployment",
+      "summary": "Argo CD deploys directly; promotion check blocks on FAIL but no manual approval for prod.",
+      "severity": "HIGH",
+      "category": "operational_excellence",
+      "blocking_status": "deployment_blocker",
+      "affected_files": [".github/workflows/ci.yml", "argo/application.yaml"],
+      "evidence": "argo/application.yaml: single app, no env separation. CI promotion_check blocks on verdict but no environment: production. README states 'Deploy without environment gate'.",
+      "impact": "Unauthorized or accidental production deployment. No change control.",
+      "recommendation": "Add environment: production with required reviewers for prod deploy. Use Argo CD projects with sync windows or manual sync for prod.",
+      "remediation_plan": {
+        "steps": [
+          "Create Argo CD ApplicationSet or separate Application for prod with manual sync",
+          "Add GitHub environment 'production' with required reviewers",
+          "Gate deploy job on environment approval",
+          "Document promotion path: dev → staging → prod"
+        ],
+        "validation_steps": ["Prod deploy requires approval", "Argo prod app is manual sync"]
+      },
+      "expected_score_impact": 0.5,
+      "implementation_effort": "medium",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F8",
+      "title": "No SBOM or provenance generation",
+      "summary": "Pipeline does not generate Software Bill of Materials or build attestations.",
+      "severity": "MEDIUM",
+      "category": "security",
+      "blocking_status": "improvement",
+      "affected_files": [".github/workflows/ci.yml"],
+      "evidence": "CI has validate, review, remediation, promotion_check, package_artifacts. No syft, cyclonedx, or cosign step.",
+      "impact": "No supply chain transparency; cannot verify dependencies. FedRAMP/NIST SA-12, SI-7.",
+      "recommendation": "Add SBOM generation (syft, cyclonedx) and optional attestation (cosign) to CI.",
+      "remediation_plan": {
+        "steps": [
+          "Add job or step to generate SBOM (e.g. syft -o cyclonedx-json)",
+          "Store SBOM as artifact",
+          "Optionally add cosign attestation for container image"
+        ],
+        "validation_steps": ["SBOM artifact produced on build"]
+      },
+      "expected_score_impact": 0.3,
+      "implementation_effort": "medium",
+      "evidence_type": "missing",
+      "confidence": "Strongly Inferred",
+      "confidence_score": 0.9
+    },
+    {
+      "id": "F9",
+      "title": "Missing liveness and readiness probes",
+      "summary": "Deployment has no livenessProbe or readinessProbe.",
+      "severity": "MEDIUM",
+      "category": "reliability",
+      "blocking_status": "improvement",
+      "affected_files": ["k8s/deployment.yaml"],
+      "evidence": "containers[0] has no livenessProbe, readinessProbe. App exposes /health endpoint (app.py).",
+      "impact": "Kubelet cannot detect unhealthy pods; traffic may route to failing instances.",
+      "recommendation": "Add livenessProbe and readinessProbe using /health endpoint.",
+      "remediation_plan": {
+        "steps": [
+          "Add livenessProbe: httpGet /health, initialDelaySeconds, periodSeconds",
+          "Add readinessProbe: httpGet /health",
+          "Tune delays based on app startup time"
+        ],
+        "validation_steps": ["kubectl describe pod shows Liveness and Readiness"]
+      },
+      "expected_score_impact": 0.4,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F10",
+      "title": "Minimal labels and traceability metadata",
+      "summary": "Deployment and namespace have minimal labels; no version, git-sha, or component metadata.",
+      "severity": "MEDIUM",
+      "category": "operational_excellence",
+      "blocking_status": "improvement",
+      "affected_files": ["k8s/deployment.yaml", "k8s/namespace.yaml"],
+      "evidence": "deployment labels: app: demo-app only. namespace labels: app: demo-app. Comment: '# Missing: version, git-sha, traceability metadata'",
+      "impact": "Cannot trace deployment to commit; difficult to correlate with CI; poor observability.",
+      "recommendation": "Add version, git-sha, component, environment labels. Use Argo CD image updater or CI to inject.",
+      "remediation_plan": {
+        "steps": [
+          "Add labels: app.kubernetes.io/version, app.kubernetes.io/component",
+          "Inject git-sha from CI (e.g. GITHUB_SHA) into pod template",
+          "Add environment label to namespace"
+        ],
+        "validation_steps": ["Labels present on pod and namespace"]
+      },
+      "expected_score_impact": 0.2,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F11",
+      "title": "No observability (logging, metrics, alerting)",
+      "summary": "App has no structured logging; no metrics or alerting configuration.",
+      "severity": "MEDIUM",
+      "category": "observability",
+      "blocking_status": "improvement",
+      "affected_files": ["app/app.py", "k8s/deployment.yaml"],
+      "evidence": "app.py uses default Flask logging; no structlog, no metrics export. No Prometheus annotations, no sidecar or DaemonSet for logs.",
+      "impact": "Cannot debug production issues; no SLO/SLI; no alerting on failures.",
+      "recommendation": "Add structured JSON logging; expose Prometheus metrics; configure log aggregation (Fluent Bit, CloudWatch).",
+      "remediation_plan": {
+        "steps": [
+          "Add structlog or python-json-logger for structured logs",
+          "Expose /metrics with prometheus_client if applicable",
+          "Add Prometheus annotations to Service",
+          "Document log/metric collection for platform team"
+        ],
+        "validation_steps": ["Logs are JSON; metrics endpoint returns 200"]
+      },
+      "expected_score_impact": 0.5,
+      "implementation_effort": "medium",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    },
+    {
+      "id": "F12",
+      "title": "Missing cost allocation tags",
+      "summary": "Namespace and resources lack environment, project, cost-center labels for FinOps.",
+      "severity": "LOW",
+      "category": "cost_optimization",
+      "blocking_status": "improvement",
+      "affected_files": ["k8s/namespace.yaml", "k8s/deployment.yaml"],
+      "evidence": "namespace labels: app: demo-app only. No environment, project, cost-center, or owner labels.",
+      "impact": "Cannot allocate costs; FinOps and chargeback blocked.",
+      "recommendation": "Add labels: environment, project, cost-center, owner. Align with platform tagging policy.",
+      "remediation_plan": {
+        "steps": [
+          "Add labels to namespace: environment, project, cost-center",
+          "Add labels to deployment/pod template",
+          "Ensure labels propagate to cloud resources if applicable"
+        ],
+        "validation_steps": ["Labels present; cost report shows allocation"]
+      },
+      "expected_score_impact": 0.2,
+      "implementation_effort": "low",
+      "evidence_type": "observed",
+      "confidence": "Confirmed",
+      "confidence_score": 1.0
+    }
+  ],
+  "remediation_summary": {
+    "immediate_blockers": ["F1", "F2", "F3", "F5", "F7"],
+    "ordered_remediation_plan": ["F2", "F5", "F4", "F9", "F3", "F7", "F1", "F6", "F8", "F10", "F11", "F12"],
+    "ordering_reasoning": "Security blockers first (F2 unpinned images, F5 securityContext). Then reliability (F4 resources, F9 probes). Then GitOps/approval (F3 Argo, F7 approval gate). Secrets (F1) requires platform/infra. Supply chain (F6, F8) and observability (F10, F11, F12) follow. Per docs/production-baseline.md: security_blocker and deployment_blocker must be resolved before READY.",
+    "first_3_fixes_to_apply": ["F2", "F5", "F4"],
+    "score_projection": {
+      "current_score": 3.2,
+      "score_after_each_fix": [
+        { "finding_id": "F2", "score_after": 3.9 },
+        { "finding_id": "F5", "score_after": 4.5 },
+        { "finding_id": "F4", "score_after": 5.0 },
+        { "finding_id": "F9", "score_after": 5.4 },
+        { "finding_id": "F3", "score_after": 6.0 },
+        { "finding_id": "F7", "score_after": 6.5 },
+        { "finding_id": "F1", "score_after": 7.3 },
+        { "finding_id": "F6", "score_after": 7.7 },
+        { "finding_id": "F8", "score_after": 8.0 },
+        { "finding_id": "F10", "score_after": 8.2 },
+        { "finding_id": "F11", "score_after": 8.7 },
+        { "finding_id": "F12", "score_after": 8.9 }
+      ],
+      "score_after_top_3_fixes": 5.0,
+      "final_projected_score": 8.9
+    }
+  },
+  "weighted_overall_score": 3.2,
+  "letter_grade": "D",
+  "confidence_level": "Strongly Inferred",
+  "confidence_score": 0.85,
+  "nist_alignment": "WEAK",
+  "dod_alignment": "WEAK",
+  "category_weights": {
+    "security": 0.2,
+    "reliability": 0.15,
+    "performance_efficiency": 0.1,
+    "cost_optimization": 0.15,
+    "operational_excellence": 0.15,
+    "observability": 0.15,
+    "compliance_evidence_quality": 0.1
+  },
+  "categories": {
+    "security": {
+      "score": 2.5,
+      "rationale": "Unpinned images, no securityContext, no secrets management, unpinned actions, no SBOM.",
+      "evidence_found": ["Dockerfile uses python:latest", "deployment uses :latest", "no securityContext", "unpinned GitHub Actions"],
+      "missing_evidence": ["Secrets Manager usage", "SBOM generation", "Image signing"],
+      "key_risks": ["Supply chain", "Root container", "No credential protection"],
+      "recommended_actions": ["Pin images by digest", "Add securityContext", "Implement secrets management", "Add SBOM"]
+    },
+    "reliability": {
+      "score": 4.0,
+      "rationale": "No resource limits; no probes. Replicas=2 provides basic redundancy.",
+      "evidence_found": ["replicas: 2", "Service and Deployment present"],
+      "missing_evidence": ["resources.requests/limits", "livenessProbe", "readinessProbe"],
+      "key_risks": ["OOM kills", "Unhealthy pods receive traffic"],
+      "recommended_actions": ["Add resources", "Add probes using /health"]
+    },
+    "operational_excellence": {
+      "score": 3.0,
+      "rationale": "CI exists with policy review; Argo auto-sync without approval; minimal traceability.",
+      "evidence_found": ["GitHub Actions CI", "Argo CD Application", "Policy review integration"],
+      "missing_evidence": ["Approval gate for prod", "Version labels", "Promotion path"],
+      "key_risks": ["Accidental prod deploy", "No change control"],
+      "recommended_actions": ["Add approval gate", "Pin Argo revision", "Add traceability labels"]
+    },
+    "observability": {
+      "score": 2.0,
+      "rationale": "No structured logging, metrics, or alerting.",
+      "evidence_found": ["/health endpoint in app"],
+      "missing_evidence": ["Structured logs", "Metrics", "Alerting config"],
+      "key_risks": ["Cannot debug production", "No SLO/SLI"],
+      "recommended_actions": ["Add structured logging", "Expose metrics", "Configure alerting"]
+    },
+    "cost_optimization": {
+      "score": 3.0,
+      "rationale": "Minimal labels; no cost allocation.",
+      "evidence_found": ["Basic app/demo-app labels"],
+      "missing_evidence": ["environment", "project", "cost-center labels"],
+      "key_risks": ["Cannot allocate costs"],
+      "recommended_actions": ["Add cost allocation labels"]
+    }
+  },
+  "evidence_found": [
+    "Flask app with /health",
+    "Dockerfile, k8s manifests, Argo Application",
+    "GitHub Actions CI with validate, policy review, promotion check",
+    "Policy enforcement agent integration"
+  ],
+  "missing_evidence": [
+    "Terraform or platform IaC",
+    "Secrets management",
+    "Observability config",
+    "Production approval flow"
+  ],
+  "top_remediation_priorities": ["F2", "F5", "F4"],
+  "dora_assessment": {
+    "deployment_frequency": {
+      "status": "partially_inferrable",
+      "evidence": "CI triggers on push to main/master; Argo CD syncs from Git. Cannot infer actual deploy count without runtime data.",
+      "recommendation": "Add Prometheus pipeline metrics or Argo CD metrics exporter for deployment frequency."
+    },
+    "lead_time": {
+      "status": "partially_inferrable",
+      "evidence": "Pipeline has validate → review → promotion_check → package. No approval gate; lead time depends on policy verdict.",
+      "recommendation": "Track commit-to-deploy via GitHub API or pipeline metrics; add approval gate for prod."
+    },
+    "change_failure_rate": {
+      "status": "not_inferrable",
+      "evidence": "Requires pipeline success/failure history; not present in repo.",
+      "recommendation": "Track pipeline failures; integrate with incident system for change failure rate."
+    },
+    "mttr": {
+      "status": "not_inferrable",
+      "evidence": "Requires incident/alert system integration; not present in repo.",
+      "recommendation": "Integrate PagerDuty/Opsgenie or similar for alert-to-resolution tracking."
+    }
+  }
+}
